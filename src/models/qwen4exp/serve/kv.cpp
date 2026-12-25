@@ -438,6 +438,24 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
     for (const auto& [pick, slot] : refilled) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
+    if (sd.idx == 0 && src.homes_bytes() > 0 && !refilled.empty()) {
+        std::string de;
+        if (ver.wait_commit(de)) {
+            apply_pending(true);
+            if (xq_drain() && !ba_job && xq_stage == 0 && pending.empty()) {
+                size_t released = 0;
+                for (const auto& [pick, slot] : refilled)
+                    if (src.home_release(pick / g.n_expert, pick % g.n_expert)) ++released;
+                for (size_t j = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); j < hi; ++j)
+                    if (host_res[j] >= 0 && src.home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert)) ++released;
+                if (released > 0) {
+                    const uint64_t freed = src.homes_reclaim() + src.homes_compact();
+                    basalt::log::info("basalt serve", "elastic KV: %zu RAM homes released, %.0f MiB freed, %.0f MiB held",
+                                      released, (double) freed / 1048576.0, (double) src.homes_bytes() / 1048576.0);
+                }
+            }
+        }
+    }
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();
@@ -731,6 +749,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
+        if (sd.idx == 0) home_kv_evicted(xc.slots_after_shrink(keep), sd.lb, sd.le);
         if (!xc.shrink(keep, e)) return false;
         if (xc.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xc.slots();
@@ -865,6 +884,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     }
     // the routed experts live on CUDA0 only: a stage's side has none to move
     if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), what, e)) return false;
+    if (sd.idx == 0) home_kv_evicted(xc.slots_after_shrink(keep), sd.lb, sd.le);
     if (!xc.shrink(keep, e)) return false;
     const int64_t live = xc.slots();
     std::vector<int32_t> off;

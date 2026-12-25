@@ -224,6 +224,17 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
     }
+    // Keep the last partial text window for the first draw on lone GEN requests when wide linear copy windows
+    // are active. Do not cross checkpoints, mix media, defer a batch admission, or shift per-row histories.
+    if (to == n - 1 && to > at && !batch_first && runtime_.admit_slot < 0 && !rt_.batch_running() &&
+        blocks_.empty() && !part_checkpoint(to) && !hist_n && max_new > 0 && !req_bias_present && !req_decode_only &&
+        ppl == nullptr && max_verify_window() > rt_.session().max_window()) {
+        const int tail = rt_.session().solo_prompt_tail(n - at);
+        if (tail > 1 && tail <= max_verify_window() && tail <= n - at) {
+            to = fold_p0 = n - tail;
+            if (to == at) return Flow::proceed;
+        }
+    }
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests

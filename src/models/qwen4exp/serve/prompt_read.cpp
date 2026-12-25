@@ -136,29 +136,43 @@ bool PromptRead::refill(std::string& e) {
     return true;
 }
 
-bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
+bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist, std::string* why) {
     // Only the doorbell path is known to send a temporarily missing expert to the CPU. A multi-slot server
     // takes the async return too, but every window then waits for the return's full publication before it
     // routes (batch.cpp, solo.cpp), so no window sees a temporarily missing expert.
     LoanReturn& job = loan_return_;
-    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
-        o.no_pool || o.diag_fixed_experts ||
-        turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
-        d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
-        srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
+    auto nope = [&](const std::string& reason) {
+        if (why != nullptr) *why = reason;
         return false;
+    };
+    if (!loan_return_ready_) return nope("not_ready");
+    if (!loan_part_complete_) return nope("part_incomplete");
+    if (o.reproducible) return nope("reproducible");
+    if (o.adapt_swaps == 0) return nope("adapt_swaps_off");
+    if (o.no_pool || o.diag_fixed_experts || turns || !stages.empty() || peer.valid() || !xpeers.empty() ||
+        !ver.loan_cpu_misses() || d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
+        srcp != &src)
+        return nope("config");
+    if (ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
+        return nope("swap_or_return_active");
 
     auto entries = p.lent;
     order_loan_return(entries, hist, prof_rank);
     std::vector<const uint8_t*> blobs;
     blobs.reserve(entries.size());
+    size_t missing_ram = 0, unpinned = 0;
     for (const auto& [expert, slot] : entries) {
         const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
         const uint8_t* blob = src.resident_blob(layer, id);
-        if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
-            host_res[(size_t) expert] != basalt::core::kNotResident)
-            return false;   // pageable or file-backed copies keep the synchronous path
+        if (blob == nullptr) { ++missing_ram; continue; }
+        if (!src.pinned(layer, id)) { ++unpinned; continue; }
+        if (xcache.device_slot(slot) == nullptr || host_res[(size_t) expert] != basalt::core::kNotResident)
+            return nope("slot_state");
         blobs.push_back(blob);
+    }
+    if (missing_ram > 0 || unpinned > 0) {
+        return nope("unbacked=" + std::to_string(missing_ram) + "/" + std::to_string(entries.size()) +
+                    (unpinned > 0 ? " unpinned=" + std::to_string(unpinned) : ""));
     }
 
     const basalt::core::OnDevice on(0);
@@ -781,7 +795,27 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
             }
         }
     }
-    if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
+    std::string async_why;
+    const bool async_ok = rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist, &async_why);
+    if (!async_ok) {
+        size_t lent_n = 0, ssd_n = 0;
+        for (const PfPart& p : rt_.pf_parts) {
+            lent_n += p.lent.size();
+            if (rt_.srcp == &rt_.src) {
+                for (const auto& [expert, slot] : p.lent) {
+                    (void) slot;
+                    if (!rt_.src.has_resident(expert / rt_.g.n_expert, expert % rt_.g.n_expert)) ++ssd_n;
+                }
+            }
+        }
+        const auto rt0 = Clock::now();
+        if (!refill(e)) return false;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - rt0).count();
+        if (lent_n > 0 && (ms >= 20.0 || ssd_n > 0)) {
+            basalt::log::info("basalt batch", "prompt loan refill (sync): %zu slots (%zu from SSD) in %.1f ms (async skipped: %s)",
+                              lent_n, ssd_n, ms, async_why.empty() ? "multi-part" : async_why.c_str());
+        }
+    }
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (release_own && !rt_.keep_own_)

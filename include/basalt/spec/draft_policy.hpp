@@ -81,6 +81,8 @@ public:
     double drafting_rate() const { return d_ms_ > 0 ? d_tok_ / d_ms_ : 0.0; }   // tokens per ms of drafted rounds
     double plain_rate() const { return p_ms_ > 0 ? 1.0 / p_ms_ : 0.0; }        // tokens per ms of plain rounds
 
+    /// A reliable suffix that fills the useful part of the window can replace a neural draft.
+    bool skip_neural(int lookup_k, int match) const;
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens

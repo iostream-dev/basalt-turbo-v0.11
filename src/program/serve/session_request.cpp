@@ -14,7 +14,7 @@ void SessionRequest::decode_state_begin() {
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_lookup_window(), 0);
+    sbuf_.assign((size_t) std::max(max_lookup_window(), rt_.session().solo_copy_window()), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -51,14 +51,25 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
-    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+    const int lookup_cap = std::max(max_lookup_window(), rt_.session().solo_copy_window());
+    const bool wide = rt_.session().solo_copy_window() > max_window();
+    int most = basalt::spec::SuffixDrafter::lookup_rows(neural, lookup_cap,
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+    if (wide && most > neural) {
+        const int tile = basalt::spec::SuffixDrafter::copy_tile(most, lookup_cap);
+        most = tile > 0 ? tile : neural;
+    }
     if (most < 2) return;
     if (most > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, fields);
         if (series > 0) {
-            T = series + 1;
+            int t = series + 1;
+            if (wide && t > neural) {
+                const int tile = basalt::spec::SuffixDrafter::copy_tile(t, lookup_cap);
+                t = tile > 0 ? tile : neural;
+            }
+            T = t;
             from_sfx = true;
             return;
         }

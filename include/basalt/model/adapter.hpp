@@ -353,6 +353,10 @@ public:
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Solo capacity for a verified copy. Neural drafts and batched requests keep max_window().
+    virtual int solo_copy_window() const { return max_window(); }
+    /// Number of final text rows, including the last input token, to fold into the first decode window.
+    virtual int solo_prompt_tail(int64_t) const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.

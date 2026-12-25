@@ -85,7 +85,7 @@ bool FileExpertSource::plan_cache_complement(
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
     bool allow_empty, bool peer_start, const std::vector<int64_t>* victim_quota,
-    int64_t prompt_lend_from, int64_t prompt_lend_hi) {
+    int64_t prompt_lend_from, int64_t prompt_lend_hi, int64_t prompt_lend_ram_bytes) {
     err.clear();
     complement_reserved_.clear();   // a failed plan's marks must not leak into a quota-free retry
     const uint64_t ram_res = platform::ram_reserve();
@@ -256,9 +256,20 @@ bool FileExpertSource::plan_cache_complement(
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
         // experts but not the free places keeps them as before: the swaps would lose their places)
-        basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
-                             "not hold; the prompt path's lend region takes the rest of it",
-                     (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+        if (prompt_lend_ram_bytes == 0) {
+            basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
+                                 "not hold; prompt-lend RAM backing is disabled (--prompt-lend-ram-mib 0)",
+                         (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+        } else if (prompt_lend_ram_bytes > 0) {
+            basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
+                                 "not hold; prompt-lend RAM backing is capped at %.2f MiB",
+                         (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0,
+                         (double) prompt_lend_ram_bytes / 1048576.0);
+        } else {
+            basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
+                                 "not hold; the prompt path's lend region takes the rest of it",
+                         (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+        }
         lend_cap = lend_room;
     } else if (budgeted) {
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
@@ -296,6 +307,13 @@ bool FileExpertSource::plan_cache_complement(
                      (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
         offsets.swap(ranked);
         bytes = at;
+        lend_from_slot = -1;
+    }
+
+    if (prompt_lend_ram_bytes == 0 && lend_from_slot >= 0 && lend_from_slot < n_slots) {
+        basalt::log::info("basalt", "FileExpertSource: prompt-lend RAM backing disabled (--prompt-lend-ram-mib 0); "
+                                    "%lld lendable GPU slots will refill from the file when lent",
+                          (long long) (n_slots - lend_from_slot));
         lend_from_slot = -1;
     }
 
@@ -345,11 +363,25 @@ bool FileExpertSource::plan_cache_complement(
     int64_t quota_reserved = 0;   // prompt-lend experts left unbacked as eligible promotion victims (victim_quota)
     int64_t backed_suffix = -1;   // actual backed primaries in the suffix (quota path only; -1 = slot count)
     int64_t quota_hi = 0;         // highest reserved slot + 1 (the reclaim floor when the quota is active)
+    bool lend_ram_capped = false;
     if (lend) {
         const int64_t prompt_lo = prompt_lend_from >= 0 ? prompt_lend_from : lend_from_slot;
         const int64_t prompt_hi = prompt_lend_hi >= 0 ? prompt_lend_hi : n_slots;
+        uint64_t lend_budget = budget;
+        if (prompt_lend_ram_bytes > 0) {
+            auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+                return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+            };
+            const bool real_spares_fit = spare_bytes > 0 && bytes <= budget && spare_bytes <= budget - bytes;
+            const uint64_t real_lend_ceil = real_spares_fit ? budget - spare_bytes : budget;
+            const uint64_t cap_lend_ceil = sat_add(bytes, (uint64_t) prompt_lend_ram_bytes);
+            if (cap_lend_ceil < real_lend_ceil) {
+                lend_ram_capped = true;
+                lend_budget = real_spares_fit ? sat_add(cap_lend_ceil, spare_bytes) : cap_lend_ceil;
+            }
+        }
         bool spares_fit = false;
-        keep_from = detail::choose_resident_room(slot_bytes, bytes, budget, lend_from_slot, spare_bytes, spares_fit);
+        keep_from = detail::choose_resident_room(slot_bytes, bytes, lend_budget, lend_from_slot, spare_bytes, spares_fit);
         if (keep_from < 0) keep_from = n_slots;
         std::vector<char> reserved(primary_gpu_pairs.size(), 0);
         if (victim_quota != nullptr && keep_from < n_slots) {
@@ -366,7 +398,7 @@ bool FileExpertSource::plan_cache_complement(
                     if (pre[i] && pair_slot[i] >= 0 && pair_slot[i] < (int64_t) charged.size())
                         charged[(size_t) pair_slot[i]] = 0;
                 bool spares_fit2 = false;
-                const int64_t keep2 = detail::choose_resident_room(charged, bytes, budget, lend_from_slot,
+                const int64_t keep2 = detail::choose_resident_room(charged, bytes, lend_budget, lend_from_slot,
                                                                    spare_bytes, spares_fit2);
                 if (keep2 >= 0) keep_from = keep2;
             }
@@ -529,7 +561,7 @@ bool FileExpertSource::plan_cache_complement(
     }
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
                                             lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
-                                            register_arena, std::move(bounds)};
+                                            register_arena, std::move(bounds), lend_ram_capped};
     load_plan.after_reads([this](std::string&) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
         pin_landed_complement();
@@ -671,7 +703,9 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
             why = complement_quota_reserved_ > 0
                       ? " (the others are read from the file when lent; " +
                             std::to_string(complement_quota_reserved_) + " left unbacked by the victim quota)"
-                      : " (the others are read from the file when lent: not enough RAM for them)";
+                      : pc.lend_ram_capped
+                            ? " (the others are read from the file when lent: capped by --prompt-lend-ram-mib)"
+                            : " (the others are read from the file when lent: not enough RAM for them)";
         basalt::log::info("basalt", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
                           why.c_str());

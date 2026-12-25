@@ -192,6 +192,7 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
                           int window_rows, std::string& err, bool mapped_shared) {
+    w_ = nullptr;
     mapped_shared_ = mapped_shared;
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
@@ -246,35 +247,34 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                      table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
     if (shortlist) {
         if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
+        // Candidate pairs for the added tier draw from the same resident codebook as base rows.
+        auto extra = dflash2_extended(vocab_, sel_rows_, listed);
+        if (!extra.empty()) listed = std::move(extra);
         if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
             basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
             shortlist = false;
         }
     }
-    // a span's place on the device: the section's offset less the cut codebooks before it
-    auto dev_off = [&](uint64_t off) {
-        if (!shortlist) return off;
-        return off - (off >= cut[0] + table_bytes ? table_bytes : 0) - (off >= cut[1] + table_bytes ? table_bytes : 0);
-    };
     auto in_cut = [&](uint64_t off, uint64_t bytes) {
         for (uint64_t c : cut)
             if (shortlist && off < c + table_bytes && c < off + bytes) return true;
         return false;
     };
-    {   // the section's bytes to the device, less the cut codebooks
-        w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
-        const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
-        const uint64_t to[3] = {cut[0], cut[1], section.bytes};
-        for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
-            const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
-            ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
-    }
-    // a device tensor's bytes; one inside a cut codebook is refused
-    auto at = [&](const std::string& name, uint64_t off, uint64_t bytes) -> uint8_t* {
-        if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return nullptr; }
-        return w_ + dev_off(off);
+    // Per-tensor device placement: Q8_0 projections that fit NVFP4_PLANES are repacked on load to NVFP4 (~half the
+    // VRAM and DRAM traffic; drafter-only so exact verification keeps target output unchanged).
+    const bool to_fp4 = basalt::core::exp_flag("df2_fp4", 1) != 0;
+    const bool fc_fp4 = basalt::core::exp_flag("df2_fc_fp4", 0) != 0;
+    const int nvfp4_k = wg::k_chunk(wg::Format::Nvfp4);
+    size_t fp4_saved = 0;
+    // Pack all per-projection FP32 scales into one device buffer (16-byte stride) to avoid dozens of tiny allocations.
+    const size_t max_scales = (size_t) (2 + 9 * c_.layers);
+    float* scale_pool = nullptr;
+    size_t scale_used = 0;
+    auto alloc_scale = [&]() -> float* {
+        if (scale_pool == nullptr) scale_pool = (float*) dev(max_scales * 4 * sizeof(float), ok);
+        if (!ok) return nullptr;
+        if (scale_used < max_scales) return scale_pool + (scale_used++) * 4;
+        return (float*) dev(sizeof(float), ok);
     };
     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
         uint64_t off = 0;
@@ -289,10 +289,19 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
         return d;
     };
-    // a projection as stored: BF16 rows, NVFP4 planes (its FP32 scale in the record), or Q8_0 blocks laid out as Q8 planes
-    // in place
-    void* q8_tmp = nullptr;
-    size_t q8_cap = 0;
+    struct Q8Tmp {
+        void* ptr = nullptr;
+        size_t cap = 0;
+        ~Q8Tmp() { reset(true); }
+        void reset(bool sync) {
+            if (ptr != nullptr) {
+                if (sync) (void) cudaDeviceSynchronize();
+                cudaFree(ptr);
+                ptr = nullptr;
+                cap = 0;
+            }
+        }
+    } q8_tmp;
     auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
         Mat m;
         uint64_t off = 0;
@@ -300,35 +309,66 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
                                : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
-        uint8_t* w = at(name, off, bytes);
-        if (w == nullptr) return m;
-        m.w = w;
-        if (type == "BF16") return m;
+        if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return m; }
+        if (type == "BF16") {
+            uint8_t* w = (uint8_t*) dev((size_t) bytes, ok);
+            if (!ok || cudaMemcpy(w, host.data() + off, (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: the weights do not fit on the device";
+                return m;
+            }
+            m.w = w;
+            return m;
+        }
         if (type == "NVFP4_PLANES") {
             const Json* sc = tens->get(name)->get("scale");
             if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
                 err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";
                 return m;
             }
+            uint8_t* w = (uint8_t*) dev((size_t) bytes, ok);
             const float v = (float) sc->num();
-            float* d = (float*) dev(sizeof(float), ok);
-            if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+            float* d = alloc_scale();
+            if (!ok || cudaMemcpy(w, host.data() + off, (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "dflash2: out of device memory";
                 return m;
             }
+            m.w = w;
             m.scale = d;
             m.fmt = wg::Format::Nvfp4;
             return m;
         }
         const size_t n = (size_t) (rows * K) / 32 * 34;
-        if (n > q8_cap) {
-            if (q8_tmp) cudaFree(q8_tmp);
-            q8_tmp = nullptr;
-            q8_cap = n;
-            if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
+        if (n > q8_tmp.cap) {
+            q8_tmp.reset(true);
+            if (cudaMalloc(&q8_tmp.ptr, n) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "dflash2: out of device memory";
+                return m;
+            }
+            q8_tmp.cap = n;
         }
-        if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
-        wg::q8_planes(q8_tmp, rows, K, w, nullptr);
+        if (cudaMemcpy(q8_tmp.ptr, host.data() + off, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "dflash2: load failed";
+            return m;
+        }
+        if (to_fp4 && (fc_fp4 || name != "fc.weight") && kernels::nvfp4p::fits(rows, K) && K % nvfp4_k == 0) {
+            const size_t pb = kernels::nvfp4p::bytes(rows, K);
+            uint8_t* w = (uint8_t*) dev(pb, ok);
+            float* sc = alloc_scale();
+            if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
+            kernels::nvfp4p::from_q8(q8_tmp.ptr, rows, K, w, sc, nullptr);
+            m.w = w;
+            m.scale = sc;
+            m.fmt = wg::Format::Nvfp4;
+            if (n > pb) fp4_saved += n - pb;
+            return m;
+        }
+        uint8_t* w = (uint8_t*) dev(n, ok);
+        if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
+        wg::q8_planes(q8_tmp.ptr, rows, K, w, nullptr);
+        m.w = w;
         m.fmt = wg::Format::Q8;
         return m;
     };
@@ -338,8 +378,15 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     norm_ = f32("norm.weight", N);
     sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
     if (!shortlist) {
-        pred_ = (const uint16_t*) (w_ + pred_off);
-        succ_ = (const uint16_t*) (w_ + succ_off);
+        uint16_t* dp = (uint16_t*) dev((size_t) table_bytes, ok);
+        uint16_t* ds = (uint16_t*) dev((size_t) table_bytes, ok);
+        if (!ok || cudaMemcpy(dp, pred_data, (size_t) table_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ds, succ_data, (size_t) table_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: the selector codebooks do not fit on the device";
+            return false;
+        }
+        pred_ = dp;
+        succ_ = ds;
     } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
         return false;
     }
@@ -366,14 +413,19 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
         D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
     }
-    if (q8_tmp) cudaFree(q8_tmp);
+    const cudaError_t se = cudaDeviceSynchronize();
+    q8_tmp.reset(false);
     if (!err.empty()) return false;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
+    if (se != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
+    if (fp4_saved > 0)
+        basalt::log::info("basalt dflash2", "repacked Q8_0 projections to NVFP4_PLANES (saved %.1f MiB VRAM)",
+                          (double) fp4_saved / (1u << 20));
     host.clear();
     host.shrink_to_fit();
     cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
+    coverage_.assign(rings_.size(), {});
     if (!rings_for(0, err)) return false;
     const int B = c_.block;
     // the draft scratch: a block per batch slot (draft takes the first block's rows)
@@ -514,6 +566,19 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need(N, {AQ, KV, KV}, RB);
             need(AQ, {N}, RB);
             need(N, {c_.ff, c_.ff}, RB);
+            if (kernels::nvfp4p::fits(c_.ff, N) && N % nvfp4_k == 0) {
+                wg::Call cl;
+                cl.fmt = wg::Format::Nvfp4;
+                cl.K = N;
+                cl.epi = wg::Epilogue::SwiGLU;
+                cl.n = 2;
+                cl.m[0].rows = cl.m[1].rows = c_.ff;
+                size_t p_sz = 0, t_sz = 0;
+                wg::workspace_need(cl, p_sz, t_sz);
+                const size_t gr = (size_t) (RB + wg::kRows - 1) / wg::kRows;
+                need_p = std::max(need_p, p_sz * gr);
+                need_t = std::max(need_t, t_sz * gr);
+            }
             need(c_.ff, {N}, RB);
             need(N, {c_.rank}, RB);
         }
@@ -537,6 +602,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     df_batch_graph_on_ = basalt::core::exp_flag("df_batch_graph", 1) != 0;
+    df2_swiglu_fuse_on_ = basalt::core::exp_flag("df2_swiglu_fuse", 1) != 0;
+    w_ = const_cast<uint8_t*>(fc_.w);
     return true;
 }
 }  // namespace basalt::core

@@ -218,6 +218,7 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    chain_state_ = nullptr;
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -252,6 +253,10 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+    if (N == 2048 && T >= (uint64_t) kSoloGraphCap)
+        chain_state_ = b.take<float>((uint64_t) g.ssm_state_size * HV * g.ssm_state_size + C * (g.ssm_d_conv - 1));
+    else
+        chain_state_ = nullptr;
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
     gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
     z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); gab_ = b.take<float>(2 * T * HV);
@@ -362,7 +367,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     max_t = plan_rows(g, ss.k, max_t);
     max_t_ = max_t;
     batch_seg_max_ = std::clamp(max_seg, 1, (int) basalt::kernels::kSegMaxT);
-    solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
+    ordinary_solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
+    solo_max_t_ = ordinary_solo_max_t_;
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
     if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT) {
@@ -404,7 +410,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
+              mapped((7 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_, "pend", &err) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, "ple", &err) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, "out", &err) &&
@@ -606,7 +612,35 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
+    {
+        int sm_major = 0;
+        cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device_ >= 0 ? device_ : 0);
+        if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty() && tp_sync_ == nullptr) {
+            const bool copy_rows = wide_copies_ && sm_major >= 12 && max_t_ >= basalt::kernels::kDecMaxT &&
+                                   basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
+            int copy_cap = max_t_ >= basalt::kernels::kDecMaxT && g.n_expert_used == 8 ? basalt::kernels::kDecMaxT : ordinary_solo_max_t_;
+            if (copy_rows && max_t_ >= kSoloGraphCap && g.n_expert_used == 8 && chain_state_ != nullptr &&
+                g.n_layers == 40 && g.n_expert == 256 && g.ssm_state_size == 128 && g.ssm_d_conv == 4 && !gs_nk0_) {
+                bool tiled = true;
+                for (int64_t l = 0; l < g.n_layers; ++l) tiled = tiled && tile_type(l) == 40;
+                if (tiled) copy_cap = kSoloGraphCap;
+            }
+            const int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? copy_cap : ordinary_solo_max_t_);
+            // Only linear copies have the extra 64-row fixed width; other requests keep ordinary solo limits.
+            if (copy_rows && want >= basalt::kernels::kDecMaxT) {
+                solo_max_t_ = (std::min)(copy_cap, want >= kSoloGraphCap ? kSoloGraphCap : (int) basalt::kernels::kDecMaxT);
+            } else {
+                solo_max_t_ = std::clamp(want, 1, (int) basalt::kernels::kVerifySegMaxT);
+            }
+            wide_copies_ = copy_rows && solo_max_t_ > ordinary_solo_max_t_;
+        } else {
+            wide_copies_ = false;
+        }
+    }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
+    if (wide_copies_)
+        basalt::log::info("basalt verify", "linear copy window: up to %d rows (ordinary solo up to %d)",
+                          solo_max_t(), ordinary_solo_max_t());
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

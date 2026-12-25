@@ -52,6 +52,7 @@ basalt::core::Verifier & Engine::stage_verb(int st) { return st == 0 ? ver_b : s
 int Engine::init_verify() {
 
     d_hist = nullptr;
+    hist_pin = nullptr;
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
     if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
@@ -68,6 +69,13 @@ int Engine::init_verify() {
     if (!fixed_experts(vh, 0)) return 1;
 
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+    if (last_st == nullptr && n_stages == 1) {
+        const basalt::core::OnDevice on_h(hist_dev);
+        if (cudaHostAlloc((void**) &hist_pin, kHistSlots * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            hist_pin = nullptr;
+        }
+    }
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_batch_on = pipe_batch_want && n_stages == 2;
     pipe_reserve_held_ = pipe_batch_on;
@@ -212,6 +220,10 @@ int Engine::init_verify() {
         o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
+    ver.set_wide_copies(df_on && !dm_on && o.linear_rows >= basalt::kernels::kDecMaxT &&
+                        o.suffix_draft > 0 && stages.empty() && !multi_gpu && !tp.active &&
+                        !peer.valid() && xpeers.empty() &&
+                        basalt::core::exp_flag("df2_chain", 0) == 0 && basalt::core::exp_flag("df2_tree", 0) == 0);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
                   err, segment, single) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||

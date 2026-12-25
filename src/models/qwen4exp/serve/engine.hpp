@@ -229,7 +229,7 @@ private:
     struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
-    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist, std::string* why = nullptr);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
@@ -261,6 +261,7 @@ private:
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     int32_t* d_hist{};
     int32_t* d_hist_b{};   ///< chain B's penalty histories (pipe_batch_on): chain B's sampler reads them while chain A's next window stages its own
+    int32_t* hist_pin{};   ///< pinned host staging for single-stage async penalty-history uploads to d_hist
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};
@@ -567,6 +568,7 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
+    void home_kv_evicted(int64_t live, int64_t lb, int64_t le);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
                       const std::function<bool(std::string&)>& before_reclaim = {});
     int64_t min_loan_chunk() const;   // the smallest chunk a prompt loan is planned for
@@ -718,7 +720,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::core::Verifier::kSoloGraphCap] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};

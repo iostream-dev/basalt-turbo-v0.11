@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slot_read.cpp - prompt reads a slot's session asks of the engine (batched and short-window
 // reads, pause and loan release).
 #include "prompt_read.hpp"
+#include "copy_window.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
@@ -262,13 +263,16 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     basalt::model::ModelSession* ms = &self;
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
-    int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
-    if (W > basalt::kernels::kSegMaxT && !solo())
+    const bool wide = df_on && !read_others_ && self.solo_copy_window() > S &&
+                      (solo() || solo_enter(self.slot(), a));
+    const int normal = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    int W = wide ? std::min(32, self.solo_copy_window()) : normal;
+    if (!wide && W > basalt::kernels::kSegMaxT && !solo())
         W = solo_enter(self.slot(), a) ? ver.solo_max_t(rview(self.slot())) : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = (int) std::min<int64_t>(W, b - q);
+        const int T = wide ? copy_rows(b - q, normal, W) : (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];

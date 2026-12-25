@@ -150,10 +150,12 @@ int resident_load(Context& context) {
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
+        const int64_t prompt_lend_ram_bytes = prompt_lend_ram_bytes_from_mib(o.prompt_lend_ram_mib);
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank,
                                                      false, o.gpus.mode != basalt::program::GpuMode::One,
-                                                     victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
+                                                     victim_quota_ptr, prompt_lend_from, prompt_lend_hi,
+                                                     prompt_lend_ram_bytes);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;

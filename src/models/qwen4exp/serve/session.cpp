@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "copy_window.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
@@ -70,6 +71,9 @@ void Session::reset() {
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
+    // The segmented planner still caps mixed batches. A lone slot can use the solo
+    // copy graph, including when the server was configured for several conversations.
+    if (slots == 1 && solo_now() && e_.ver.wide_copies()) return (std::min)(batch_capacity(), solo_copy_window());
     if (e_.ver.zero_doorbell()) {
         // Budget for lookup proposals up to the per-segment limit. The planner packs only the
         // rows actually proposed, so a neural-only round still uses the drafter's block width.
@@ -118,13 +122,25 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || (e_.ver.wide_copies() && rows == solo_copy_window()));
+}
+
+int Session::solo_copy_window() const {
+    const int n = max_window();
+    if (e_.adapter_of(b_) >= 0) return n;
+    return e_.ver.wide_copies() && n > 1 && n < e_.ver.solo_max_t() ? e_.ver.solo_max_t() : n;
+}
+
+int Session::solo_prompt_tail(int64_t rows) const {
+    if (rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
+    return copy_tail(rows, max_window(), (std::min)(32, solo_copy_window()));
 }
 
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
+    // Wide linear copies use solo_copy_window() at fixed tile widths, keeping ordinary lookups within ordinary_solo_max_t().
     if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
-    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+    return e_.batch_spec ? (std::min)(e_.S, e_.ver.ordinary_solo_max_t()) : 1;
 }
 
 int Session::solo_series_rows(const SeriesHistory& h) const {
@@ -147,6 +163,7 @@ int Session::solo_series_rows(const SeriesHistory& h) const {
 int Session::window_limit(int64_t) const {
     // The first window may fall back to a segment if the slot cannot bind its solo graphs.
     // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (e_.ver.wide_copies() && !solo_now()) return max_window();
     if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
     return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0 ? 0 : basalt::kernels::kSegMaxT;
 }

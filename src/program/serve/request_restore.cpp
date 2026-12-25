@@ -103,12 +103,13 @@ void Request::respell_prompt() {
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) backed);
-    if (first_token_timing) {
+    const bool cold_large = n >= 8192 && meet.held * 2 < n;
+    if (first_token_timing || cold_large) {
         const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
                               longest_shared < 0 ? "no candidate" : "no eligible continuation";
-        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
-                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
-                          (long long) meet.held);
+        basalt::log::info("basalt serve", "prompt continuation: %s, prompt %lld tokens, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) n,
+                          (long long) std::max<int64_t>(0, longest_shared), (long long) meet.held);
     }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);

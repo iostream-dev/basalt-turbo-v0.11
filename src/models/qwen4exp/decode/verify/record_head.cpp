@@ -134,6 +134,9 @@ bool Verifier::WindowRecorder::head() {
                         T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
                         i8p_vhead_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
                                         v_.head_logits_, (int) v_.n_vocab_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    } else if (w8a8_vhead_full_supported((int) N, v_.tp_r0_, T)) {
+                        w8a8_vhead_full_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                              v_.head_logits_, (int) v_.n_vocab_, cs);
                     } else {
                         i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
                                        v_.head_logits_, (int) v_.n_vocab_, cs);
@@ -152,6 +155,8 @@ bool Verifier::WindowRecorder::head() {
                     if (v_.head_keep_d_ != nullptr && !all_rows && T <= i8p_vhead_columns())
                         i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
                                   v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    else if (w8a8_vhead_full_supported((int) N, (int) v_.n_vocab_, T))
+                        w8a8_vhead_full(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                     else
                         i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {

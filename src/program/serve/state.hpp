@@ -449,8 +449,30 @@ public:
     }
     bool lookup_prompt_rows = false;
     bool lookup_full_series = false;
+    // Staged edit/quote/splice drafts for the next solo lookup_window (consumed once when hist size matches).
+    mutable std::vector<int32_t> solo_copy_{};
+    mutable size_t solo_copy_hist_ = 0;
+    mutable const basalt::spec::SuffixDrafter* solo_copy_src_ = nullptr;
+    void clear_solo_copy() const {
+        solo_copy_.clear();
+        solo_copy_hist_ = 0;
+        solo_copy_src_ = nullptr;
+    }
+    void stage_solo_copy(const basalt::spec::SuffixDrafter* src, const int32_t* tokens, int count) const {
+        if (src == nullptr || tokens == nullptr || count <= 0) { clear_solo_copy(); return; }
+        solo_copy_.assign(tokens, tokens + count);
+        solo_copy_hist_ = src->size();
+        solo_copy_src_ = src;
+    }
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
                       const int32_t* drafts, int count, bool fields = false) const {
+        if (!solo_copy_.empty() && solo_copy_src_ == &index) {
+            const int prepared = (int) solo_copy_.size();
+            const bool valid = solo_copy_hist_ == index.size() && prepared > 0 && prepared < rows;
+            if (valid) std::copy_n(solo_copy_.data(), prepared, out);
+            clear_solo_copy();
+            if (valid) return prepared;
+        }
         const auto bytes = [this](int32_t id) { return token_bytes(id); };
         int k = index.propose_series(generated, rows - 1, out, bytes,
                                      [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_rows);
@@ -595,6 +617,12 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        bool hybrid = false;             // suffix extended an incomplete neural proposal; drawn_drafts no longer applies
+        int copy_rows = 0;               // pending prepared copy/edit/splice/series width (including anchor), cleared at accept
+        int copy_match = 0;              // verbatim suffix match behind copy_rows (0 for edit/splice/series)
+        bool copy_series = false;        // copy_rows came from a sampled numeric series proposal
+        bool copy_series_active = false; // current running window used copy_series (for partial-accept backoff)
+        int series_backoff = 0;          // rounds to pause sampled numeric series after a partial accept
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE

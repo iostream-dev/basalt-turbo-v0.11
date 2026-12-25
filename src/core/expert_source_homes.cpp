@@ -164,6 +164,7 @@ uint64_t FileExpertSource::homes_reclaim() {
         freed += r.bytes;
         homes_.erase(homes_.begin() + (ptrdiff_t) k);
     }
+    if (homes_.empty() && homes_pending_.empty()) homes_next_ = homes_start();
     return freed;
 }
 

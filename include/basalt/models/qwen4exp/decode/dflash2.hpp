@@ -32,6 +32,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -79,22 +80,24 @@ struct Dflash2GraphCache {
         std::vector<int> key;   // [out0, block, sess[0..count-1]]
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
+        bool extended = false;
     };
     static constexpr size_t kMaxBatch = 16;
     std::vector<Batch> batches;
 
-    Batch* find(int out0, int block, const int* sess, int count) {
+    Batch* find(int out0, int block, const int* sess, int count, bool extended = false) {
         for (Batch& g : batches)
-            if (g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
+            if (g.extended == extended && g.key.size() == (size_t) count + 2 && g.key[0] == out0 && g.key[1] == block &&
                 std::equal(sess, sess + count, g.key.begin() + 2))
                 return &g;
         return nullptr;
     }
 
-    Batch* admit(int out0, int block, const int* sess, int count) {
-        if (Batch* g = find(out0, block, sess, count)) return g;
+    Batch* admit(int out0, int block, const int* sess, int count, bool extended = false) {
+        if (Batch* g = find(out0, block, sess, count, extended)) return g;
         if (batches.size() >= kMaxBatch) return nullptr;
         Batch& g = batches.emplace_back();
+        g.extended = extended;
         g.key.reserve((size_t) count + 2);
         g.key.push_back(out0);
         g.key.push_back(block);
@@ -102,8 +105,8 @@ struct Dflash2GraphCache {
         return &g;
     }
 
-    bool solo_ready(int sess, int block) {
-        const Batch* g = find(0, block, &sess, 1);
+    bool solo_ready(int sess, int block, bool extended = false) {
+        const Batch* g = find(0, block, &sess, 1, extended);
         return g ? g->exec != nullptr || !g->tried : batches.size() < kMaxBatch;
     }
 
@@ -264,14 +267,20 @@ private:
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
-    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0,
+                    bool extended = false);
+    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s,
+                         std::string& err, bool extended = false);
     bool retire_scratch(std::string& err);
     void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
     void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
-    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
-    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
-    void run_part(int k, cudaStream_t s);
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, bool extended = false);   // the head's candidates and the path through them
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr, bool extended = false);
+    void run_part(int k, cudaStream_t s, bool extended = false);
+    bool init_extended(int64_t n_vocab, const std::vector<int32_t>& base, const std::vector<int32_t>& extra, std::string& err);
+    void reset_extended();
+    bool send_extended(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    bool is_added(int32_t id) const { return id >= 0 && (size_t) id < added_.size() && added_[(size_t) id] != 0; }
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -328,6 +337,16 @@ private:
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
+    // optional widened solo draft vocabulary (base + added tier + context rows), activated on recent added-tier anchors
+    int32_t* extended_map_ = nullptr;
+    int64_t extended_base_ = 0, extended_rows_ = 0;
+    std::vector<uint8_t> added_;
+    std::vector<DraftCoverage> coverage_;
+    Dflash2CtxRows ext_ctx_;
+    std::mutex ext_ctx_mu_;
+    int32_t* ext_stage_ = nullptr;
+    cudaEvent_t ext_stage_done_ = nullptr;
+    bool ext_stage_pending_ = false;
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
@@ -362,10 +381,11 @@ private:
     cudaStream_t scratch_stream_ = nullptr;
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
+    bool df2_swiglu_fuse_on_ = true;
     bool batch_warmed_ = false;
     bool graph_position_ok(int sess, int64_t pos, int block);
     Dflash2GraphCache graph_cache_;
-    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs (+1 slot for extended head)
     bool graphs_ = true;
 };
 

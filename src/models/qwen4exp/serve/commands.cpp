@@ -221,12 +221,11 @@ Engine::~Engine() {
     df_tap_hosts.clear();
     df_pf_tap_dev.clear();
     df_tap_dev[0] = df_tap_dev[1] = nullptr;
-    if (d_hist != nullptr) {
+    if (hist_pin != nullptr) { cudaFreeHost(hist_pin); hist_pin = nullptr; }
+    if (d_hist != nullptr || d_hist_b != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
-        cudaFree(d_hist);
-        d_hist = nullptr;
-        if (d_hist_b != nullptr) cudaFree(d_hist_b);
-        d_hist_b = nullptr;
+        if (d_hist != nullptr) { cudaFree(d_hist); d_hist = nullptr; }
+        if (d_hist_b != nullptr) { cudaFree(d_hist_b); d_hist_b = nullptr; }
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;

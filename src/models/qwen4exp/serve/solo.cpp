@@ -134,7 +134,7 @@ void Engine::solo_leave(std::string& e) {
 
 Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
     const int b = slot.slot();
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;
+    const int MR = ver.solo_max_t();
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
     drive.d.row_adapter = nullptr;
@@ -196,13 +196,20 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     const int hn = r.history != nullptr ? r.history_len : 0;
     if (hn > 0) {
         const int rows = r.n_tokens;
+        const bool async_ok = hist_pin != nullptr && last_st == nullptr && n_stages == 1;
+        int32_t* const dst_h = async_ok ? hist_pin : hist_stage.data();
         for (int j = 0; j < rows; ++j) {
-            int32_t* row = hist_stage.data() + (size_t) j * (size_t) hn;
+            int32_t* row = dst_h + (size_t) j * (size_t) hn;
             std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
         }
+        const size_t bytes = (size_t) rows * (size_t) hn * sizeof(int32_t);
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+        const cudaError_t ce = async_ok ? cudaMemcpyAsync(d_hist, hist_pin, bytes, cudaMemcpyHostToDevice, ver.stream())
+                                        : basalt::core::device_copy(d_hist, hist_stage.data(), bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
             return {Status::Error, "the penalty histories could not be staged"};
+        }
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
     {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
@@ -235,8 +242,9 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
     // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
-    if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
-        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
+    if ((r.n_tokens == ver.series_rows() || (ver.wide_copies() && r.n_tokens > ver.ordinary_solo_max_t())) &&
+        !peer.valid() && heat.empty())
+        drive.d.usage_weight = (float) ver.ordinary_solo_max_t() / (float) r.n_tokens;
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
@@ -377,6 +385,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
+    rank_ahead();   // hide next round's adaptive swap ranking while the GPU executes the draft graph
     const bool took = use_batch_graph
                           ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
                           : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
@@ -434,6 +443,7 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
             state->ple.table->prefetch_rows(rows);
         }
     }
+    rank_ahead();   // hide next round's adaptive swap ranking while the GPU executes the draft graph
     solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }

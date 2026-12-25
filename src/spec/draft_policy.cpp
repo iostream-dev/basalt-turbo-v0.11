@@ -1,5 +1,6 @@
 // src/spec/draft_policy.cpp - see include/basalt/spec/draft_policy.hpp.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 
@@ -88,6 +89,14 @@ double DraftPolicy::best_rate() const {
         hi = std::max(hi, (c_ok_[b] + kChancePriorN * top) / (c_n_[b] + kChancePriorN));
     }
     return hi;
+}
+
+bool DraftPolicy::skip_neural(int lookup_k, int match) const {
+    // The anchor takes one row. Require a full proposal on short windows and keep the long-match guard.
+    constexpr int order = SuffixDrafter::LONG_ORDER;
+    const int needed = std::min(order, max_t_ - 1);
+    const int min_match = needed < order ? 6 * order : 2 * order;
+    return needed > 0 && match >= min_match && lookup_k >= needed && lookup_rate(match) >= 0.90;
 }
 
 double DraftPolicy::lookup_rate(int match) const {
@@ -276,15 +285,18 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
-    if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
-    t = std::clamp(t, 1, kMaxT);
-    observe_cost(t, round_ms);
+    const int orig_t = t;
+    if (lookup && !match && orig_t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
+    if (orig_t <= kMaxT) {
+        t = std::clamp(orig_t, 1, kMaxT);
+        observe_cost(t, round_ms);
+    }
     if (lookup) {
         if (!match) return;   // a series has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
-        bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
-    } else {
+        bad_[b] = kDecay * bad_[b] + (accepted < orig_t - 1 ? 1.0 : 0.0);
+    } else if (orig_t <= kMaxT) {
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;

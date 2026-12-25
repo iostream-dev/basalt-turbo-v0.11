@@ -217,7 +217,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
-                    watch = ThinkWatch()
+                    watch = ThinkWatch(ngram_n=self.thinking_loop_ngram,
+                                       ngram_repeats=self.thinking_loop_ngram_repeats)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -421,6 +422,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if not (live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
                                         if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                                or watch.ngram_reason
                                                 or think_stagnated):
                                             pending_pieces.append(piece)
                                             continue
@@ -483,11 +485,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                if state0 == "reasoning" and parser.state != "reasoning":
+                                    watch.reset_ngram()
+                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                     or watch.ngram_reason or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = (watch.ngram_reason or think_stagnated
+                                                   or f"repeated one token {watch.run_n} times")
                                     watch.reset_fences()
+                                    watch.reset_ngram()
                                     break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")

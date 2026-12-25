@@ -189,6 +189,7 @@ class Qwen4(Qwen):
     uses_template_source = False
     terse_block = True
     reasoning_close = "</think>"
+    reasoning_ban = "<think>"   # ban <think> for the rest of the turn so thinking cannot reopen
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
     marked_controls = MARKED
